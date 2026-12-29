@@ -1,0 +1,1970 @@
+diff --git a/src/cherky/App.tsx b/src/cherky/App.tsx
+--- a/src/cherky/App.tsx
++++ b/src/cherky/App.tsx
+@@ -1650,7 +1650,7 @@
+         />
+       )}
+ 
+-      {/* A page keeps the board's corner controls, with its own toolbar centered below them. */}
++      {/* Page writing scrolls independently of the viewport-pinned controls. */}
+       {engine.page && (
+         <PageView
+           key={engine.boardId}
+@@ -1708,6 +1708,7 @@
+         {pointerMode && (
+           <label
+             data-ui
++            data-page-title
+             dir="ltr"
+             className="fixed z-[48] flex cursor-text items-center rounded-lg px-1.5"
+             style={{
+@@ -1787,7 +1788,7 @@
+           className="archive-wrap fixed inset-0 z-[60]"
+           data-closing={archive === "closing"}
+           // (while it is leaving, the board underneath is already the one that is touched)
+-          style={{ pointerEvents: archive === "closing" ? "none" : "auto" }}
++          style={{ pointerEvents: archive === "closing" ? "none" : "auto", ...(engine.page ? { top: "var(--vv-top, 0px)", bottom: "auto", height: "var(--page-vh, 100%)" } : {}) }}
+         >
+           <div
+             aria-hidden
+diff --git a/src/cherky/components/ArchivePanel.tsx b/src/cherky/components/ArchivePanel.tsx
+--- a/src/cherky/components/ArchivePanel.tsx
++++ b/src/cherky/components/ArchivePanel.tsx
+@@ -617,9 +617,10 @@
+     <div
+       data-ui
+       dir={dirOf(lang)}
+-      // (a panel at the left of the board, five sixths of its width)
++      // The gap to the plus button mirrors that button's right-hand screen margin.
+       className="menu-backdrop menu-page archive-panel absolute inset-y-0 left-0 z-[1]"
+-      style={{ width: "83.3334%" }}
++      data-archive-panel
++      style={{ width: `calc(100% - ${ui.btn}px - ${sa.right} - ${sa.right})` }}
+     >
+       <div
+         className="no-scrollbar absolute inset-0 overflow-y-auto overscroll-contain"
+diff --git a/src/cherky/components/PageView.tsx b/src/cherky/components/PageView.tsx
+--- a/src/cherky/components/PageView.tsx
++++ b/src/cherky/components/PageView.tsx
+@@ -1,121 +1,63 @@
+-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
++import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
+ import type { Engine } from "../lib/engine";
+ import { CARD_COLORS, COLORS, FONT_SNAPS, MAX_FONT, MIN_FONT, VIVID_COLORS, contrastWith, textColorFor } from "../lib/theme";
+-import { keyboardInset } from "../lib/keyboard";
+ import { lineDirection, noteTyping } from "../lib/direction";
+-import { caretLineTop, feedTarget, Glide, setMirrorText, FEED_BIAS } from "../lib/pageFeed";
+ import { t, useLang } from "../lib/i18n";
+ import { metrics, safe, useCompact } from "../lib/ui";
++import { usePageViewport } from "../lib/pageViewport";
++import { usePageWriting, type PagePosition } from "../lib/usePageWriting";
+ import { PieSlices } from "./ColorWheel";
+ 
+ interface Props {
+   engine: Engine;
+   onChange: () => void;
+-  /** the copy button: the text of the page goes on the clipboard (the app says "Copied") */
+   onCopy: () => void;
+-  /** the delete question was answered with yes: the page is thrown away */
+   onDelete: () => void;
+   controlsHidden: boolean;
+-  /** `by` tells the page why the chrome went away: only a chrome the person hid themselves is brought back
+-   *  by the tap that reveals it — a chrome that went away with the scroll is already on its way back the
+-   *  moment the person scrolls up, so a tap then is the person's own business (it places the caret). */
+   onControlsHiddenChange: (hidden: boolean, by?: "manual" | "scroll") => void;
+-  /** a swipe to the right on the page: the left panel (the archive) comes in */
+   onOpenPanel?: () => void;
+ }
+ 
+-/** the colour of the text on a page of this colour (the same rule as the text of a card) */
+ export const pageInk = (color: string) => textColorFor(color);
+ 
+ const PAGE_LINE_HEIGHT = 1.7;
+-
+-/** the least room the page keeps below its text (px) */
+-const PAGE_BOTTOM = 12;
+-/** the room below the writing is only ever given more of, never less: taking it back would move the page under the person */
+-const ROOM_SLACK = 3;
+-
+-const TYPING_IDLE_MS = 2000;
+-const GLIDE = "top .2s cubic-bezier(0.2, 0.8, 0.2, 1)";
+-
+-/** how far the page must be scrolled down (the finger dragged up) before its buttons and its title go away (px) */
+-const HIDE_ON_SCROLL = 12;
+-/** how far it must be scrolled back up before they come back (px) — a little is enough */
+-const SHOW_ON_SCROLL = 6;
+-/** how long a scroll is kept out of account after a caret move or a letter: the browser keeps the caret in
+- *  sight on its own in that moment, and that is not a look around by the person */
+-const OWN_SCROLL_MS = 400;
+-
+-/** a text box: the one that has the phone's keyboard when it is up */
+-const isTextBox = (el: EventTarget | null): el is HTMLTextAreaElement | HTMLInputElement =>
+-  el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && /^(text|search)?$/.test(el.type));
+-
+-const sv = { fill: "none", stroke: "currentColor", strokeLinecap: "round", strokeLinejoin: "round" } as const;
+-const icon = (children: ReactNode, size: number, sw = 1.8) => (
+-  <svg width={size} height={size} viewBox="0 0 24 24" {...sv} strokeWidth={sw} aria-hidden>
++const keepFocus = (e: MouseEvent) => e.preventDefault();
++const icon = (children: ReactNode, size: number, strokeWidth = 1.8) => (
++  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+     {children}
+   </svg>
+ );
+-
+-/* the text-size slider: the same thin pill as the one under a card's buttons — only the track and a round handle, gently magnetic to the
+-   three marked sizes (see FontSlider) */
+-const END = 10;
+-const HOLD = 3;
+-const PULL = 8;
+-const pull = (d: number): number => {
+-  const a = Math.abs(d);
+-  if (a >= PULL) return d;
+-  if (a <= HOLD) return 0;
+-  return Math.sign(d) * (a - HOLD) * (PULL / (PULL - HOLD));
+-};
+ 
+ interface SliderProps {
+   value: number;
+   ink: string;
+   panel: string;
+-  /** the length of the pill (it stands upright: the smallest text size at the bottom, the biggest at the top) */
+   length: number;
+-  /** the thickness of the pill */
+   thickness: number;
+-  /** where the pill is: its top (any CSS length) and the distance of its left edge from the left edge of the screen */
+   top: string;
+-  left: string;
+-  onValue: (v: number) => void;
++  right: string;
++  onValue: (value: number) => void;
+   onSnap: () => void;
+-  onSliding: (on: boolean) => void;
+ }
+ 
+-function PageFontSlider({ value, ink, panel, length, thickness, top, left, onValue, onSnap, onSliding }: SliderProps) {
+-  const drag = useRef<number | null>(null);
++function PageFontSlider({ value, ink, panel, length, thickness, top, right, onValue, onSnap }: SliderProps) {
++  const box = useRef<HTMLDivElement>(null);
++  const pointer = useRef<number | null>(null);
+   const latched = useRef<number | null>(null);
+-  const box = useRef<HTMLDivElement>(null);
+-  const trackL = length - END * 2;
+-  const span = MAX_FONT - MIN_FONT;
+-  const k = (value - MIN_FONT) / span;
+-  /** how far up the track (from its bottom end) a text size stands */
+-  const at = (v: number) => ((v - MIN_FONT) / span) * trackL;
+-
+-  const apply = (clientY: number) => {
+-    const bottom = (box.current?.getBoundingClientRect().top ?? 0) + END + trackL;
+-    const px = Math.min(trackL, Math.max(0, bottom - clientY));
+-    let near = FONT_SNAPS[0];
+-    for (const s of FONT_SNAPS) if (Math.abs(px - at(s)) < Math.abs(px - at(near))) near = s;
+-    const d = px - at(near);
+-    if (Math.abs(d) <= HOLD) {
+-      if (latched.current !== near) {
+-        latched.current = near;
+-        onSnap();
+-      }
+-    } else if (Math.abs(d) > PULL) latched.current = null;
+-    onValue(MIN_FONT + ((at(near) + pull(d)) / trackL) * span);
++  const inset = 14;
++  const track = length - 2 * inset;
++  const at = (n: number) => ((n - MIN_FONT) / (MAX_FONT - MIN_FONT)) * track;
++  const x = inset + at(value);
++
++  const apply = (clientX: number) => {
++    const px = Math.max(0, Math.min(track, clientX - (box.current?.getBoundingClientRect().left ?? 0) - inset));
++    const nearest = FONT_SNAPS.reduce((a, b) => Math.abs(at(a) - px) <= Math.abs(at(b) - px) ? a : b);
++    const distance = px - at(nearest);
++    const snapped = Math.abs(distance) <= 3;
++    if (snapped && latched.current !== nearest) onSnap();
++    latched.current = snapped ? nearest : null;
++    onValue(snapped ? nearest : MIN_FONT + (px / track) * (MAX_FONT - MIN_FONT));
+   };
+-  const end = () => {
+-    if (drag.current === null) return;
+-    drag.current = null;
+-    latched.current = null;
+-    onSliding(false);
+-  };
+-  /** a place on the track, as a distance from the top of the pill */
+-  const y = (fromBottom: number) => END + trackL - fromBottom;
+ 
+   return (
+     <div
+@@ -123,836 +65,221 @@
+       data-ui
+       data-page-font
+       role="slider"
+-      aria-orientation="vertical"
++      tabIndex={0}
++      aria-orientation="horizontal"
+       aria-label={t("Text size")}
+       aria-valuemin={MIN_FONT}
+       aria-valuemax={MAX_FONT}
+-      aria-valuenow={value}
+-      className="page-in fixed touch-none select-none"
+-      style={{
+-        left,
+-        top,
+-        width: thickness,
+-        height: length,
+-        borderRadius: 999,
+-        border: `1.3px solid ${ink}`,
+-        background: panel,
+-        boxShadow: "0 8px 18px -10px rgba(71,68,64,0.45)",
+-        color: ink,
+-        cursor: "ns-resize",
+-        zIndex: 5,
+-        transition: GLIDE,
+-      }}
+-      onMouseDown={(e) => e.preventDefault()}
++      aria-valuenow={Math.round(value)}
++      aria-valuetext={`${Math.round(value)}px`}
++      className="page-pop-in absolute touch-none select-none rounded-full"
++      style={{ right, top, width: length, height: thickness, border: `1.5px solid ${ink}`, background: panel, color: ink, cursor: "ew-resize", zIndex: 5 }}
++      onMouseDown={keepFocus}
+       onPointerDown={(e) => {
+         if (e.pointerType === "mouse" && e.button !== 0) return;
+-        try {
+-          e.currentTarget.setPointerCapture(e.pointerId);
+-        } catch {
+-          /* ignore */
+-        }
+-        drag.current = e.pointerId;
+-        latched.current = FONT_SNAPS.includes(value) ? value : null;
+-        onSliding(true);
+-        apply(e.clientY);
+-      }}
+-      onPointerMove={(e) => {
+-        if (drag.current === e.pointerId) apply(e.clientY);
+-      }}
+-      onPointerUp={end}
+-      onPointerCancel={end}
+-      onLostPointerCapture={end}
++        e.preventDefault();
++        e.currentTarget.setPointerCapture(e.pointerId);
++        pointer.current = e.pointerId;
++        apply(e.clientX);
++      }}
++      onPointerMove={(e) => { if (pointer.current === e.pointerId) apply(e.clientX); }}
++      onPointerUp={() => { pointer.current = null; latched.current = null; }}
++      onPointerCancel={() => { pointer.current = null; latched.current = null; }}
++      onLostPointerCapture={() => { pointer.current = null; }}
++      onKeyDown={(e) => {
++        const step = e.shiftKey ? 3 : 1;
++        const next = e.key === "Home" ? MIN_FONT : e.key === "End" ? MAX_FONT : ["ArrowRight", "ArrowUp"].includes(e.key) ? value + step : ["ArrowLeft", "ArrowDown"].includes(e.key) ? value - step : null;
++        if (next === null) return;
++        e.preventDefault();
++        e.stopPropagation();
++        onValue(Math.min(MAX_FONT, Math.max(MIN_FONT, next)));
++      }}
+     >
+-      <div aria-hidden className="pointer-events-none absolute" style={{ top: END, height: trackL, left: "50%", width: 2, marginLeft: -1, borderRadius: 2, background: ink, opacity: 0.25 }} />
+-      <div aria-hidden className="pointer-events-none absolute" style={{ top: y(trackL * k), height: trackL * k, left: "50%", width: 2, marginLeft: -1, borderRadius: 2, background: ink, opacity: 0.8 }} />
+-      {FONT_SNAPS.map((s) => (
+-        <div
+-          key={s}
+-          aria-hidden
+-          className="pointer-events-none absolute"
+-          style={{ top: y(at(s)) - 2.5, left: "50%", width: 5, height: 5, marginLeft: -2.5, borderRadius: 999, background: ink, boxShadow: `0 0 0 1.5px ${panel}`, opacity: s <= value ? 1 : 0.55 }}
+-        />
++      <span aria-hidden className="pointer-events-none absolute rounded-full" style={{ left: inset, top: "50%", marginTop: -1, width: track, height: 2, background: ink, opacity: 0.22 }} />
++      <span aria-hidden className="pointer-events-none absolute rounded-full" style={{ left: inset, top: "50%", marginTop: -1, width: at(value), height: 2, background: ink, opacity: 0.8 }} />
++      {FONT_SNAPS.map((n) => (
++        <span key={n} aria-hidden className="pointer-events-none absolute rounded-full" style={{ left: inset + at(n) - 2.5, top: "50%", marginTop: -2.5, width: 5, height: 5, background: ink, boxShadow: `0 0 0 2px ${panel}`, opacity: n <= value ? 1 : 0.5 }} />
+       ))}
+-      <div
+-        aria-hidden
+-        className="pointer-events-none absolute"
+-        style={{ top: y(trackL * k) - 9, left: "50%", width: 18, height: 18, marginLeft: -9, borderRadius: 999, background: ink, boxShadow: `0 0 0 3px ${panel}` }}
+-      />
++      <span aria-hidden className="pointer-events-none absolute rounded-full" style={{ left: x - 8, top: "50%", marginTop: -8, width: 16, height: 16, background: ink, boxShadow: `0 0 0 3px ${panel}` }} />
+     </div>
+   );
+ }
+ 
+-/**
+- * A PAGE: not a card, a whole sheet. It fills the screen in the colour of the circle that opened it, and everything on it is text — there is
+- * nothing here that belongs to cards (no making, moving, selecting, linking or grouping). The round buttons of the app's corners, the
+- * board's title and the panel stay over it, as they are on a board.
+- *
+- * The page toolbar is centered below the corner buttons and steps aside while the person types.
+- */
+ export default function PageView({ engine, onChange, onCopy, onDelete, controlsHidden, onControlsHiddenChange, onOpenPanel }: Props) {
+-  useLang(); // (the words on the buttons follow the language of the interface — the direction of the writing does not)
++  useLang();
+   const compact = useCompact();
+   const u = metrics(compact);
+   const sa = safe(u.edge);
+   const page = engine.page;
+-  const rootRef = useRef<HTMLDivElement>(null);
+   const areaRef = useRef<HTMLTextAreaElement>(null);
+-  /** a press on the bar, the colours or the slider is going on: which text box had the keyboard when it began (null = none had it) */
+-  const press = useRef<{ holder: HTMLElement | null; until: number } | null>(null);
+-  // The reveal tap must not move the caret; touch scrolling remains native while controls are hidden.
+-  const revealSelection = useRef<{ start: number; end: number; direction: "forward" | "backward" | "none"; scrollTop: number } | null>(null);
+-  /** the question "delete this page?" is open: the bar holds ✕ and ✓ */
++  const mirrorRef = useRef<HTMLDivElement>(null);
++  const menuId = useId();
++  const [barOpen, setBarOpen] = useState(false);
+   const [asking, setAsking] = useState(false);
+-  /** the colours of a page are open (and whether they are the bright ones) */
+   const [picking, setPicking] = useState(false);
+   const [bright, setBright] = useState(false);
+-  /** the text-size slider is open, and a finger is on its handle (the rest of the bar steps aside meanwhile) */
+   const [sizing, setSizing] = useState(false);
+-  const [sliding, setSliding] = useState(false);
+-  /** how much of the screen the phone's keyboard covers */
+-  const [kb, setKb] = useState(0);
+-  const [vw, setVw] = useState(() => (typeof window === "undefined" ? 360 : window.innerWidth));
+-  const [vh, setVh] = useState(() => (typeof window === "undefined" ? 640 : window.innerHeight));
+-  /** the page's button bar (delete, colour, text size, copy, hide) is open: it stands in a column under the toggle button, under "+" */
+-  const [barOpen, setBarOpen] = useState(false);
+-  /** the newest "open the panel" of the app (the swipe listener is put up once) */
+-  const openPanelRef = useRef(onOpenPanel);
+-  openPanelRef.current = onOpenPanel;
+-  const [caretPosition, setCaretPosition] = useState(() => page?.text.length ?? 0);
+-  const [typing, setTyping] = useState(false);
+-  const idleTimer = useRef(0);
+-  const composing = useRef(false);
+-  /** invisible twin of the text box: it wraps the page's text exactly as the text box does, so the caret's line can be found (see lib/pageFeed) */
+-  const mirrorRef = useRef<HTMLDivElement>(null);
+-  /** the glide that carries the page's scroll (the page's own camera — the one rule is in lib/pageFeed) */
+-  const glide = useRef<Glide | null>(null);
+-  /** the page's text as the feed last saw it: whether a letter was written since, or the caret only moved */
+-  const fedText = useRef<string | null>(null);
+-  /** the controls were just brought back over the page: the person's own place is put back, and the feed leaves it alone for a moment */
+-  const holdFeed = useRef(0);
+-  /** the room the page keeps below its text (px) — the page's own `keepRoomBelow`: enough that the line being written on
+-   *  can be brought up to its height and still leave the lower part of the screen free for what is coming next */
+-  const [room, setRoom] = useState(PAGE_BOTTOM);
+-
+-  /** why the chrome is away right now: the person hid it (the tap that brings it back is theirs), or it went
+-   *  with the scroll (the scroll back up brings it back) */
+-  const hiddenBy = useRef<"manual" | "scroll" | null>(null);
+-  /** a scroll the page itself is about to make, or the browser is about to make for the caret, until then */
+-  const ownScrollUntil = useRef(0);
+-  /** the newest chrome state and its setter, so the scroll listener never has to be taken down and put up again */
+-  const chromeRef = useRef({ hidden: controlsHidden, change: onControlsHiddenChange });
+-  chromeRef.current = { hidden: controlsHidden, change: onControlsHiddenChange };
+-
+-  const setChrome = (hidden: boolean, by: "manual" | "scroll") => {
+-    hiddenBy.current = hidden ? by : null;
+-    chromeRef.current.change(hidden, by);
+-  };
+-
+-  /** the caret moved, or a letter was written: whatever scrolls the page in the next moment is not the person's own look around */
+-  const ownScroll = () => {
+-    ownScrollUntil.current = performance.now() + OWN_SCROLL_MS;
+-  };
+-
+-  const barRef = useRef<HTMLDivElement>(null);
+-
+-  /** the colours and the text-size slider are put away */
+-  const closeOpenControls = () => {
++  const hiddenFocus = useRef(false);
++  const revealPosition = useRef<PagePosition | null>(null);
++  const swipe = useRef<{ x: number; y: number; time: number } | null>(null);
++
++  const closeMenu = useCallback(() => {
++    setBarOpen(false);
++    setAsking(false);
+     setPicking(false);
+     setSizing(false);
+-    setSliding(false);
++  }, []);
++
++  const writing = usePageWriting({ pageId: engine.boardId, page, areaRef, mirrorRef, onDismissControls: closeMenu });
++  const { width: viewportWidth } = usePageViewport(writing.onViewportResize);
++
++  useEffect(() => { if (controlsHidden) closeMenu(); }, [controlsHidden, closeMenu]);
++
++  useEffect(() => {
++    if (!barOpen) return;
++    const escape = (e: KeyboardEvent) => {
++      if (e.key !== "Escape") return;
++      e.preventDefault();
++      e.stopImmediatePropagation();
++      closeMenu();
++    };
++    window.addEventListener("keydown", escape, true);
++    return () => window.removeEventListener("keydown", escape, true);
++  }, [barOpen, closeMenu]);
++
++  const reveal = () => {
++    const position = revealPosition.current ?? writing.capture();
++    onControlsHiddenChange(false, "manual");
++    if (position) writing.restore(position, hiddenFocus.current);
++    revealPosition.current = null;
++    hiddenFocus.current = false;
+   };
+-  /** the text box had the keyboard when the hide button was pressed: the tap that brings the controls back gives it again */
+-  const hadFocus = useRef(false);
+-
+-  /** the controls come back (after the hide button): and with them the caret and the keyboard, if the text had them when it was pressed */
+-  const reveal = () => {
+-    const area = areaRef.current;
+-    const keyboard = hadFocus.current;
+-    hadFocus.current = false;
+-    glide.current?.stop(); // (the page goes back to where the person left it, not where a glide was taking it)
+-    holdFeed.current = performance.now() + 160;
+-    setChrome(false, "manual");
+-    const selection = revealSelection.current;
+-    revealSelection.current = null;
+-    if (!area) return;
+-    if (keyboard) {
+-      try {
+-        area.focus({ preventScroll: true });
+-      } catch {
+-        /* ignore */
+-      }
+-    } else if (document.activeElement === area) {
+-      area.blur(); // (a tap that brings the controls back is not a tap that asks for the keyboard)
+-    }
+-    if (selection) {
+-      area.setSelectionRange(selection.start, selection.end, selection.direction);
+-      area.scrollTop = selection.scrollTop;
+-    }
+-  };
++
+   const revealRef = useRef(reveal);
+   revealRef.current = reveal;
+-
+-  const pauseToolbar = () => {
+-    window.clearTimeout(idleTimer.current);
+-    setTyping(true);
+-    setPicking(false);
+-    setSizing(false);
+-    setSliding(false);
+-    setAsking(false);
+-    if (!composing.current) idleTimer.current = window.setTimeout(() => setTyping(false), TYPING_IDLE_MS);
+-  };
+-
+-  useEffect(() => () => window.clearTimeout(idleTimer.current), []);
+-
+-  // Native selection changes also cover programmatic selection and mobile caret handles.
+-  useEffect(() => {
+-    const syncCaret = () => {
+-      const area = areaRef.current;
+-      if (area && document.activeElement === area) setCaretPosition(area.selectionEnd);
+-    };
+-    document.addEventListener("selectionchange", syncCaret);
+-    return () => document.removeEventListener("selectionchange", syncCaret);
+-  }, []);
+-
+-  // Keep the writing above a phone keyboard without moving the top toolbar.
+-  useEffect(() => {
+-    let timers: number[] = [];
+-    let frame = 0;
+-    // THE PAGE DOES NOT MOVE WITH THE BROWSER'S PAN. When the keyboard comes up for a line that lies low on the screen, the browser pans the
+-    // visual viewport down to keep the caret in sight, and everything fixed to the layout viewport (the buttons, the title, the frame) is
+-    // carried up out of sight with it. The page therefore follows the visible part of the screen: it is moved down by exactly what the browser
+-    // panned (`--vv-top`, which the app's own corner buttons read too), so every button stays where it was on the screen. It is written straight
+-    // to the style (not through a render), and for a moment after a focus it is read every frame, so there is no lag behind the pan.
+-    const panned = () => {
+-      const vv = window.visualViewport;
+-      return vv && !(vv.scale > 1.05) ? Math.max(0, Math.round(vv.offsetTop * 100) / 100) : 0;
+-    };
+-    const pin = () => {
+-      const px = `${panned()}px`;
+-      if (document.documentElement.style.getPropertyValue("--vv-top") !== px) document.documentElement.style.setProperty("--vv-top", px);
+-    };
+-    const follow = (ms: number) => {
+-      window.cancelAnimationFrame(frame);
+-      const until = performance.now() + ms;
+-      const tick = () => {
+-        pin();
+-        if (performance.now() < until) frame = window.requestAnimationFrame(tick);
+-      };
+-      tick();
+-    };
+-    const upd = () => {
+-      // (the page's own feed is about to follow a keyboard that changed: that scroll is not the person's)
+-      ownScroll();
+-      pin();
+-      // (the page stands on the visible part of the screen — see `pin` — so the keyboard covers what is under the visible part only)
+-      setKb(keyboardInset((rootRef.current?.clientHeight || window.innerHeight) + panned()));
+-      setVw(window.innerWidth);
+-      setVh(window.innerHeight);
+-    };
+-    const soon = () => {
+-      follow(900);
+-      timers.forEach((id) => window.clearTimeout(id));
+-      timers = [0, 120, 300, 650].map((ms) => window.setTimeout(upd, ms));
+-    };
+-    const vv = window.visualViewport;
+-    const vk = (navigator as Navigator & { virtualKeyboard?: EventTarget }).virtualKeyboard;
+-    vv?.addEventListener("resize", upd);
+-    vv?.addEventListener("scroll", upd);
+-    vk?.addEventListener("geometrychange", upd);
+-    window.addEventListener("resize", upd);
+-    document.addEventListener("focusin", soon);
+-    document.addEventListener("focusout", soon);
+-    upd();
+-    return () => {
+-      window.cancelAnimationFrame(frame);
+-      document.documentElement.style.removeProperty("--vv-top");
+-      timers.forEach((id) => window.clearTimeout(id));
+-      vv?.removeEventListener("resize", upd);
+-      vv?.removeEventListener("scroll", upd);
+-      vk?.removeEventListener("geometrychange", upd);
+-      window.removeEventListener("resize", upd);
+-      document.removeEventListener("focusin", soon);
+-      document.removeEventListener("focusout", soon);
+-    };
+-  }, []);
+-
+-  // A press on the bar (or on the colours, or the slider) never changes who has the keyboard: a text box that has it keeps it, and one
+-  // that has not is not given it — so the keyboard neither comes up nor goes away because of a button. The buttons already refuse the
+-  // focus when they are pressed (see `keep`); this is for the browsers that move it anyway — it puts it back at once.
+-  useEffect(() => {
+-    const live = () => {
+-      const p = press.current;
+-      return p && performance.now() < p.until ? p : null;
+-    };
+-    const taken = (e: FocusEvent) => {
+-      const p = live();
+-      if (!p || !isTextBox(e.target) || e.target === p.holder) return;
+-      e.target.blur();
+-      p.holder?.focus({ preventScroll: true });
+-    };
+-    const lost = (e: FocusEvent) => {
+-      const p = live();
+-      const holder = p?.holder;
+-      if (!p || !holder || e.target !== holder || isTextBox(e.relatedTarget)) return;
+-      queueMicrotask(() => {
+-        if (live() === p && holder.isConnected && document.activeElement !== holder) holder.focus({ preventScroll: true });
+-      });
+-    };
+-    // (a press anywhere else is the person's own business: the text box may take the focus then)
+-    const elsewhere = (e: Event) => {
+-      if (!(e.target as Element | null)?.closest?.("[data-page-controls]")) press.current = null;
+-    };
+-    // (the press is over a moment after the finger lifts — the focus moves, if it moves, before the click — and a key is the person's own
+-    //  doing: an Escape that puts the keyboard away is not to be undone)
+-    const settle = () => {
+-      if (press.current) press.current.until = Math.min(press.current.until, performance.now() + 400);
+-    };
+-    const over = () => {
+-      press.current = null;
+-    };
+-    document.addEventListener("focusin", taken, true);
+-    document.addEventListener("focusout", lost, true);
+-    document.addEventListener("pointerdown", elsewhere, true);
+-    document.addEventListener("pointerup", settle, true);
+-    document.addEventListener("keydown", over, true);
+-    return () => {
+-      document.removeEventListener("focusin", taken, true);
+-      document.removeEventListener("focusout", lost, true);
+-      document.removeEventListener("pointerdown", elsewhere, true);
+-      document.removeEventListener("pointerup", settle, true);
+-      document.removeEventListener("keydown", over, true);
+-    };
+-  }, []);
+-
+-  // THE COLOURS AND THE TEXT SIZE ARE ONLY OPEN WHILE THEY ARE BEING USED. Whatever the person does after opening them — whether they
+-  // changed anything or not — closes them the moment they go back to the writing (a tap on the text, a key) or press anywhere else
+-  // that is not the colour button, the size button or the colours / the slider themselves.
+-  useEffect(() => {
+-    const away = (e: Event) => {
+-      const el = e.target as Element | null;
+-      if (el?.closest?.("[data-page-colors], [data-page-font], [data-page-action='color'], [data-page-action='font']")) return;
+-      closeOpenControls();
+-    };
+-    document.addEventListener("pointerdown", away, true);
+-    return () => document.removeEventListener("pointerdown", away, true);
+-  }, []);
+-
+-  // Escape reveals the controls before it can dismiss the page.
+   useEffect(() => {
+     if (!controlsHidden) return;
+-    const reveal = (e: KeyboardEvent) => {
++    const escape = (e: KeyboardEvent) => {
+       if (e.key !== "Escape") return;
+-          e.preventDefault();
+-          e.stopImmediatePropagation();
+-          revealRef.current();
+-        };
+-    window.addEventListener("keydown", reveal, true);
+-    return () => window.removeEventListener("keydown", reveal, true);
+-  }, [controlsHidden, onControlsHiddenChange]);
+-
+-  // THE CHROME FOLLOWS THE PERSON'S OWN SCROLL. A finger that drags the writing up the screen (the person is
+-  // reading what lies below) takes the buttons and the title away with it, so the writing is what is left; a
+-  // finger that drags it back down brings them back, and so does arriving at the very top of the page. Only
+-  // the person's own scroll counts: the page's own glide (the typewriter feed, lib/pageFeed) and the scroll
+-  // the browser makes to keep the caret in sight are not a look around, so they leave the chrome where it is.
+-  useEffect(() => {
+-    const ta = areaRef.current;
+-    if (!ta) return;
+-    let last = ta.scrollTop;
+-    let drift = 0;
+-    const theirs = () =>
+-      performance.now() >= ownScrollUntil.current &&
+-      performance.now() >= holdFeed.current + OWN_SCROLL_MS &&
+-      !glide.current?.running;
+-    const onScroll = () => {
+-      const d = ta.scrollTop - last;
+-      last = ta.scrollTop;
+-      if (!d) return;
+-      // (a chrome the person hid with the hide button stays away however the page is scrolled: only a tap brings it back)
+-      if (hiddenBy.current === "manual") {
+-        drift = 0;
+-        return;
+-      }
+-      if (!theirs()) {
+-        drift = 0;
+-        return;
+-      }
+-      if (Math.sign(d) !== Math.sign(drift)) drift = 0; // (a change of direction begins again)
+-      drift += d;
+-      if (ta.scrollTop <= 0) {
+-        // (the top of the page: everything comes back, wherever the finger was going)
+-        drift = 0;
+-        if (chromeRef.current.hidden) setChrome(false, "scroll");
+-        return;
+-      }
+-      if (drift >= HIDE_ON_SCROLL) {
+-        drift = 0;
+-        if (!chromeRef.current.hidden) setChrome(true, "scroll");
+-      } else if (drift <= -SHOW_ON_SCROLL) {
+-        drift = 0;
+-        if (chromeRef.current.hidden) setChrome(false, "scroll");
+-      }
++      e.preventDefault();
++      e.stopImmediatePropagation();
++      revealRef.current();
+     };
+-    ta.addEventListener("scroll", onScroll, { passive: true });
+-    return () => ta.removeEventListener("scroll", onScroll);
+-  }, []);
+-
+-  // THE PAGE FOLLOWS THE WRITING (lib/pageFeed — the same rule the board's camera keeps for a card, brought to the one
+-  // scroll container a page has: its text box). While a page is written on, the line that is being written on is held a
+-  // little beyond the MIDDLE of what can be seen, with room below it for what is coming next, and it is never let out of
+-  // sight. The scroll never jumps: it glides, a line at a time, on the same ease the board's camera takes — and it is the
+-  // person's between one letter and the next (a wheel, a finger or a scroll key stops the glide where it is).
+-  const feedNow = () => {
+-    const ta = areaRef.current;
+-    const m = mirrorRef.current;
+-    const p = page;
+-    if (!ta || !m || !p || document.activeElement !== ta) return; // (nothing is being written unless the text box has the keyboard)
+-    if (performance.now() < holdFeed.current) return; // (the person's own place is being put back: leave it there)
+-    const writing = fedText.current !== p.text || ta.selectionStart === ta.value.length;
+-    fedText.current = p.text;
+-    // the twin is laid out as the text box is, so its lines are the text box's lines
+-    const cs = getComputedStyle(ta);
+-    const lineH = parseFloat(cs.lineHeight) || p.fontSize * PAGE_LINE_HEIGHT;
+-    const padTop = parseFloat(cs.paddingTop) || 0;
+-    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+-    m.style.width = `${Math.max(0, ta.clientWidth - padX)}px`;
+-    setMirrorText(m, p.text);
+-    const top = caretLineTop(m, ta.selectionEnd, lineH, padTop);
+-    if (top === null) return;
+-    // the room the page keeps below the writing: enough that the line being written on can sit at its height — a little
+-    // past the middle of what can be seen — with the lower part of the screen free below it. It is only ever given more
+-    // of, never less: taking it back would shorten the page under the person and move what they are looking at.
+-    const below = Math.max(0, padTop + m.offsetHeight - (top + lineH));
+-    const want = Math.max(PAGE_BOTTOM, ta.clientHeight * (0.5 - FEED_BIAS) - below);
+-    const more = Math.max(0, want - room);
+-    if (more > ROOM_SLACK) setRoom(want);
+-    const to = feedTarget({
+-      lineTop: top,
+-      lineH,
+-      viewH: ta.clientHeight,
+-      scrollTop: ta.scrollTop,
+-      maxScroll: Math.max(0, ta.scrollHeight - ta.clientHeight + more),
+-      writing,
+-    });
+-    if (to === null) return;
+-    glide.current ??= new Glide();
+-    glide.current.to(ta, to);
+-  };
+-  const feedRef = useRef(feedNow);
+-  feedRef.current = feedNow;
+-
+-  // It runs once the text box has been given its new text and the screen has been told how tall the keyboard now is,
+-  // before the browser paints — so the glide sets out from where the new line already is. Nothing is moved for a mere
+-  // look around: only the text, the caret, the size of the writing or the room the screen leaves moves the page.
+-  useLayoutEffect(() => {
+-    fedText.current = null; // (another page came up: the first letter written on it is a change, not a continuation)
+-    glide.current?.stop();
+-    setRoom(PAGE_BOTTOM); // (its sheet begins as a sheet, with no room of another page's writing under it)
+-    feedRef.current();
+-  }, [page]);
+-  useLayoutEffect(() => {
+-    feedRef.current();
+-  }, [page?.text, page?.fontSize, caretPosition, kb, vw]);
+-
+-  // Between one letter and the next the scroll is the person's: a wheel, a finger or a scroll key stops the glide at once.
+-  useEffect(() => {
+-    const ta = areaRef.current;
+-    if (!ta) return;
+-    const stop = () => glide.current?.stop();
+-    const key = (e: KeyboardEvent) => {
+-      if (e.key === "PageUp" || e.key === "PageDown" || e.key === "Home" || e.key === "End" || e.key === " ") stop();
+-    };
+-    ta.addEventListener("wheel", stop, { passive: true });
+-    ta.addEventListener("touchstart", stop, { passive: true });
+-    ta.addEventListener("pointerdown", stop);
+-    ta.addEventListener("keydown", key);
+-    return () => {
+-      ta.removeEventListener("wheel", stop);
+-      ta.removeEventListener("touchstart", stop);
+-      ta.removeEventListener("pointerdown", stop);
+-      ta.removeEventListener("keydown", key);
+-    };
+-  }, []);
+-  useEffect(() => () => glide.current?.stop(), []);
+-
+-  // the room the screen leaves the writing changed — the keyboard came up, the phone was turned, the window was made
+-  // smaller — and the line being written on is brought back to its height, with room below it again.
+-  useEffect(() => {
+-    const ta = areaRef.current;
+-    if (!ta || typeof ResizeObserver === "undefined") return;
+-    const ro = new ResizeObserver(() => feedRef.current());
+-    ro.observe(ta);
+-    return () => ro.disconnect();
+-  }, []);
+-
+-  // the archive's search of "only this page": a paragraph was chosen — the text goes to where it starts
+-  useEffect(() => {
+-    const go = (e: Event) => {
+-      const ta = areaRef.current;
+-      const pos = Number((e as CustomEvent).detail);
+-      if (!ta || !Number.isFinite(pos)) return;
+-      const at = Math.max(0, Math.min(ta.value.length, pos));
+-      const ratio = ta.value.length ? at / ta.value.length : 0;
+-      // (the page goes to the paragraph, not to where the writing was: the feed leaves it alone for a moment)
+-      glide.current?.stop();
+-      holdFeed.current = performance.now() + 160;
+-      ta.scrollTop = Math.max(0, ratio * ta.scrollHeight - ta.clientHeight / 3);
+-      try {
+-        ta.setSelectionRange(at, at);
+-      } catch {
+-        /* ignore */
+-      }
+-    };
+-    window.addEventListener("cherky:page-go", go);
+-    return () => window.removeEventListener("cherky:page-go", go);
+-  }, []);
+-
+-  // A SWIPE TO THE RIGHT, anywhere on the page, brings the left panel in (the same panel the panel button opens). It has to be a clear, quick
+-  // swipe that is mostly sideways — a finger that drags a selection, a handle, the slider or a button is not one, and neither is a scroll.
+-  useEffect(() => {
+-    const root = rootRef.current;
+-    if (!root) return;
+-    let from: { x: number; y: number; t: number } | null = null;
+-    const start = (e: TouchEvent) => {
+-      const el = e.target as Element | null;
+-      const ta = areaRef.current;
+-      // (a second finger, a press on a control, or a selection being worked on: none of these is a swipe)
+-      if (e.touches.length !== 1 || el?.closest?.("button, input, [data-page-controls], [data-page-font], [data-page-colors]") || (ta && ta.selectionStart !== ta.selectionEnd)) {
+-        from = null;
+-        return;
+-      }
+-      from = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: performance.now() };
+-    };
+-    const end = (e: TouchEvent) => {
+-      const f = from;
+-      from = null;
+-      if (!f || !e.changedTouches.length) return;
+-      const dx = e.changedTouches[0].clientX - f.x;
+-      const dy = e.changedTouches[0].clientY - f.y;
+-      if (dx >= 64 && Math.abs(dy) <= dx * 0.55 && performance.now() - f.t <= 900) openPanelRef.current?.();
+-    };
+-    const cancel = () => {
+-      from = null;
+-    };
+-    root.addEventListener("touchstart", start, { passive: true });
+-    root.addEventListener("touchend", end, { passive: true });
+-    root.addEventListener("touchcancel", cancel, { passive: true });
+-    return () => {
+-      root.removeEventListener("touchstart", start);
+-      root.removeEventListener("touchend", end);
+-      root.removeEventListener("touchcancel", cancel);
+-    };
+-  }, [!!page]);
++    window.addEventListener("keydown", escape, true);
++    return () => window.removeEventListener("keydown", escape, true);
++  }, [controlsHidden]);
+ 
+   if (!page) return null;
+ 
+   const fill = page.color;
+   const ink = pageInk(fill);
+-  // (the buttons' line and icon: the colour of the app's card palette that stands out best from the page, as on a card's own bar)
++  const appInk = engine.dark ? COLORS.card : COLORS.umber;
++  const panel = engine.dark ? "#26262a" : "#ffffff";
+   const barInk = contrastWith([fill]);
+-  const panel = engine.dark ? "#26262a" : "#ffffff";
+-  // THE BUTTONS OF THE PAGE are the round buttons of the app, exactly: the size, the fill and the line of the "+" (never the colour of the page).
++  const dir = lineDirection(page.text, writing.caretPosition);
+   const btn = u.btn;
+-  const gap = u.gap;
+-  /** the colour of the app's own line and icons (it follows the mode of the app, never the page's colour) */
+-  const appInk = engine.dark ? COLORS.card : COLORS.umber;
+-  // THE COLUMN AT THE LEFT: the panel button (in the app's chrome), then the toggle of the page's button bar, then the bar itself — one
+-  // button under the other, every step the size of a round button and the gap between two of them. What opens from a button of the bar
+-  // (the colours, the slider) stands at the RIGHT of it.
+-  const toggleTop = `calc(${sa.top} + ${u.btn + u.gap}px)`;
+-  const barTop = `calc(${sa.top} + ${2 * (u.btn + u.gap)}px)`;
+-  /** what opens from a button of the bar stands at its right: this is its left edge */
+-  const popLeft = `calc(${sa.left} + ${u.btn + 10}px)`;
+-  /** the middle of the n-th button of the bar, from the top of the screen */
+-  const centerOf = (n: number) => `calc(${barTop} + ${n * (btn + gap) + btn / 2}px)`;
+-  /** a drop-out of this height, standing at the right of the n-th button, centred on it — and never off the screen */
+-  const popTop = (n: number, h: number) =>
+-    `max(calc(${sa.top} + ${u.btn + 6}px), min(calc(${centerOf(n)} - ${h / 2}px), calc(100dvh - ${sa.bottom} - ${kb}px - ${h}px - 6px)))`;
+-  const dir = lineDirection(page.text, caretPosition);
+-  // THE PAGE HAS NO FRAME AT THE TOP. The room above the writing is PADDING of the page's own scroll
+-  // container, not a band of the page's colour lying over the text: the writing begins exactly where it
+-  // did (below the title and the corner buttons, one line lower than v1.7_5), but when the page is
+-  // scrolled its text rises all the way to the top edge of the screen, with nothing of the page covering
+-  // it. (a notch, where there is one, is the only thing that stays above the writing)
++  const ic = compact ? 18 : 20;
++  const toggleTop = `calc(${sa.top} + ${3 * (btn + u.gap)}px)`;
++  const barRight = `calc(${sa.right} + ${btn + u.gap}px)`;
++  const popTop = `calc(${toggleTop} + ${btn + 12}px)`;
++  const availableWidth = viewportWidth - 2 * u.edge - btn - u.gap;
++  const palette = bright ? VIVID_COLORS : CARD_COLORS;
++  const colourGap = compact ? 10 : 12;
++  const swatch = Math.min(compact ? 26 : 30, (availableWidth - palette.length * colourGap) / (palette.length + 1));
+   const textTop = "env(safe-area-inset-top)";
+   const overTop = `max(0px, calc(${sa.top} - env(safe-area-inset-top)))`;
+-  const headerH = `calc(${overTop} + ${2 * u.btn + u.gap + 10}px)`;
++  const headerH = `calc(${overTop} + ${2 * btn + u.gap + 10}px)`;
+   const textPadTop = `calc(${headerH} + ${4 + 3 * page.fontSize * PAGE_LINE_HEIGHT}px)`;
+-  const textBottom = `calc(${sa.bottom} + ${kb}px)`;
+   const side = `max(${compact ? 22 : 32}px, env(safe-area-inset-left))`;
+   const sideR = `max(${compact ? 22 : 32}px, env(safe-area-inset-right))`;
+-  const toolbarHidden = typing || sliding;
+-
+-  // (the very look of the "+": the panel colour of the app for the fill, the app's ink for the line and the icon — and not the page's colour)
+-  const ring: CSSProperties = { background: panel, color: appInk, border: `1.5px solid ${appInk}`, width: btn, height: btn };
+-  const keep = (e: ReactMouseEvent) => e.preventDefault(); // (a press on a button must not take the keyboard from the text)
+-  const bt = "flex shrink-0 items-center justify-center rounded-full transition-transform active:scale-95";
+-  const ic = compact ? 18 : 20;
+-
+-  const ask = () => {
+-    setPicking(false);
+-    setSizing(false);
+-    setAsking(true);
+-  };
+-
+-  // the colours: circles of the card palette (or the bright ones), then the wheel that swaps them — the very circles of a card's colour bar
+-  const palette = bright ? VIVID_COLORS : CARD_COLORS;
+-  const sd = compact ? 26 : 30;
+-  const colourGap = compact ? 12 : 14;
+-  /** the colours stand in a column at the left of the colour button: the usual ones and the wheel */
+-  const pickerH = (palette.length + 1) * sd + palette.length * colourGap;
+-  const pickerRow = barOpen && picking && !asking && (
+-    <div
+-      data-ui
+-      data-page-colors
+-      role="group"
+-      aria-label={t("Change colour")}
+-      className="page-in fixed flex flex-col items-center justify-center"
+-      style={{ left: popLeft, top: popTop(1, pickerH), width: sd + 8, gap: colourGap, zIndex: 5, transition: GLIDE }}
+-    >
+-      {palette.map((c) => {
+-        const chosen = fill === c;
+-        return (
+-          <button
+-            key={`${bright}${c}`}
+-            type="button"
+-            data-page-colour={c}
+-            aria-label={t("Colour {color}", { color: c })}
+-            title={t("Colour {color}", { color: c })}
+-            aria-pressed={chosen}
+-            onMouseDown={keep}
+-            onClick={() => {
+-              engine.setPageColor(c);
+-              if (!bright) setPicking(false);
+-              onChange();
+-            }}
+-            className="hit-pad rounded-full transition-[box-shadow] duration-200"
+-            style={{ position: "relative", width: sd, height: sd, background: c, boxShadow: `inset 0 0 0 1px rgba(71,68,64,0.4), 0 0 0 2px ${fill}${chosen ? `, 0 0 0 4px ${barInk}` : ""}` }}
+-          />
+-        );
+-      })}
+-      <button
+-        type="button"
+-        data-page-wheel
+-        aria-label={bright ? t("Back to the usual colours") : t("Bright colours")}
+-        title={bright ? t("Back to the usual colours") : t("Bright colours")}
+-        aria-pressed={bright}
+-        onMouseDown={keep}
+-        onClick={() => setBright((b) => !b)}
+-        className="hit-pad overflow-hidden rounded-full"
+-        style={{ position: "relative", width: sd, height: sd, boxShadow: `inset 0 0 0 1px rgba(71,68,64,0.4), 0 0 0 2px ${fill}${bright || !CARD_COLORS.includes(fill) ? `, 0 0 0 4px ${barInk}` : ""}` }}
+-      >
+-        <PieSlices colors={bright ? CARD_COLORS : VIVID_COLORS} size={sd} />
+-      </button>
+-    </div>
+-  );
+-
+-  // (the text-size slider stands upright at the left of its button: the smallest text at the bottom, the biggest at the top)
+-  const sliderL = Math.min(240, Math.max(140, vh - kb - 5 * (u.btn + u.gap) - 40));
+-  const rootStyle = { background: fill, color: ink, transform: "translate3d(0, var(--vv-top, 0px), 0)", "--page-sel": ink === COLORS.ink ? "rgba(23,23,25,0.2)" : "rgba(216,213,204,0.3)" } as CSSProperties;
++  const ring: CSSProperties = { width: btn, height: btn, background: panel, color: appInk, border: `1.5px solid ${appInk}` };
++  const bt = "page-round flex shrink-0 cursor-pointer items-center justify-center rounded-full transition-transform active:scale-95";
++  const textStyle: CSSProperties = { fontSize: page.fontSize, lineHeight: PAGE_LINE_HEIGHT, textAlign: "start", unicodeBidi: "plaintext", fontFamily: '"Inter", "Estedad", ui-sans-serif, system-ui, sans-serif' };
++  const rootStyle = { background: fill, color: ink, top: "var(--vv-top, 0px)", height: "var(--page-vh, 100dvh)", "--page-sel": ink === COLORS.ink ? "rgba(23,23,25,0.2)" : "rgba(216,213,204,0.3)" } as CSSProperties;
+ 
+   return (
+     <div
+-      ref={rootRef}
+       data-ui
+       data-page
+       data-page-dir={dir}
+       data-controls-hidden={controlsHidden}
+-      className="fixed inset-0 z-[40]"
++      className="fixed inset-x-0 z-[40]"
+       style={rootStyle}
+       onPointerDownCapture={(e) => {
+         if (!controlsHidden) return;
+-        // (a chrome that went away with the scroll is on its way back the moment the person scrolls up: a tap
+-        //  then is theirs — it places the caret as usual. Only a chrome the person hid themselves keeps the
+-        //  tap, so that the tap that brings it back does not move the caret as well)
+-        if (hiddenBy.current !== "manual") return;
+-        const area = areaRef.current;
+-        if (area) revealSelection.current = { start: area.selectionStart, end: area.selectionEnd, direction: area.selectionDirection, scrollTop: area.scrollTop };
++        revealPosition.current = writing.capture();
+         if (e.pointerType === "mouse") e.preventDefault();
+       }}
+-      onPointerCancelCapture={() => { revealSelection.current = null; }}
+-      onMouseDownCapture={(e) => {
+-        // (the tap that brings the controls back never places the caret or raises the keyboard by itself: the text takes no focus from it)
+-        if (controlsHidden && hiddenBy.current === "manual") e.preventDefault();
+-      }}
++      onPointerCancelCapture={() => { revealPosition.current = null; }}
++      onMouseDownCapture={(e) => { if (controlsHidden) e.preventDefault(); }}
+       onClickCapture={(e) => {
+         if (!controlsHidden) return;
+-        if (hiddenBy.current === "manual") {
+-          e.preventDefault();
+-          e.stopPropagation();
+-          reveal();
++        e.preventDefault();
++        e.stopPropagation();
++        reveal();
++      }}
++      onTouchStart={(e) => {
++        const target = e.target as Element;
++        const ta = areaRef.current;
++        if (e.touches.length !== 1 || target.closest("button, [data-page-controls]") || (ta && ta.selectionStart !== ta.selectionEnd)) {
++          swipe.current = null;
+           return;
+         }
+-        glide.current?.stop(); // (the page goes back to where the person left it, not where a glide was taking it)
+-        holdFeed.current = performance.now() + 160;
+-        setChrome(false, "manual");
+-        revealSelection.current = null;
+-      }}
+-      // (the page is not the board: nothing that is pressed here is a press on the board)
++        swipe.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, time: performance.now() };
++      }}
++      onTouchEnd={(e) => {
++        const from = swipe.current;
++        swipe.current = null;
++        if (!from || !e.changedTouches.length) return;
++        const dx = e.changedTouches[0].clientX - from.x;
++        const dy = e.changedTouches[0].clientY - from.y;
++        if (dx >= 64 && Math.abs(dy) <= dx * 0.55 && performance.now() - from.time <= 900) {
++          writing.pause();
++          closeMenu();
++          onOpenPanel?.();
++        }
++      }}
++      onTouchCancel={() => { swipe.current = null; }}
+       onWheel={(e) => e.stopPropagation()}
+     >
+       <textarea
+         ref={areaRef}
+         data-page-text
+         aria-label={t("Page")}
+-        // Native per-paragraph bidi keeps mixed-language lines independent, including pasted text.
+         dir={dir}
+         spellCheck={false}
+         autoComplete="off"
+         autoCapitalize="sentences"
+         value={page.text}
+         onChange={(e) => {
+-          noteTyping(e.nativeEvent); // (a letter typed with another keyboard is the keyboard's new script)
+-          ownScroll(); // (the feed is about to move the page: that scroll is not the person's)
+-          setCaretPosition(e.target.selectionEnd);
++          noteTyping(e.nativeEvent);
+           engine.setPageText(e.target.value);
+-          pauseToolbar();
++          writing.onInput();
+           onChange();
+         }}
+-        onSelect={(e) => {
+-          ownScroll(); // (the browser keeps a caret that moved in sight by itself)
+-          setCaretPosition(e.currentTarget.selectionEnd);
+-        }}
+-        onCompositionStart={() => {
+-          composing.current = true;
+-          pauseToolbar();
+-        }}
+-        onCompositionEnd={() => {
+-          composing.current = false;
+-          pauseToolbar();
+-        }}
+-        onFocus={(e) => {
+-          ownScroll(); // (the browser brings the caret into sight when the text takes the keyboard)
+-          setCaretPosition(e.currentTarget.selectionEnd);
+-          // (a chrome that went away with the scroll comes back the moment the person taps to write)
+-          if (hiddenBy.current === "scroll" && chromeRef.current.hidden) setChrome(false, "scroll");
+-          // (writing again puts the colours and the slider away)
+-          setPicking(false);
+-          setSizing(false);
+-        }}
+         className="page-text page-in absolute m-0 block resize-none border-0 bg-transparent outline-none"
+-        style={{
+-          left: 0,
+-          right: 0,
+-          // (the page's sheet reaches the top edge of the screen: what is above the writing is the page's own
+-          //  padding, so it scrolls away with the writing and the text is never covered at the top)
+-          top: textTop,
+-          bottom: textBottom,
+-          paddingLeft: side,
+-          paddingRight: sideR,
+-          paddingTop: textPadTop,
+-          // the room the page keeps below its writing: what the feed needs to bring the line being written on up to its
+-          // height while the lower part of the screen stays free below it (see feedNow)
+-          paddingBottom: room,
+-          fontSize: page.fontSize,
+-          lineHeight: PAGE_LINE_HEIGHT,
+-          textAlign: "start",
+-          unicodeBidi: "plaintext",
+-          // Inter handles Latin; Arabic-script glyphs fall back to Estedad on the same page.
+-          fontFamily: '"Inter", "Estedad", ui-sans-serif, system-ui, sans-serif',
+-          color: ink,
+-          caretColor: ink,
+-          overflowY: "auto",
+-          overscrollBehavior: "contain",
+-          // (a text box is a scroll container of its own: the board's "touch-action: none" does not reach it)
+-          touchAction: "pan-y",
+-          WebkitUserSelect: "text",
+-          userSelect: "text",
+-        }}
++        style={{ ...textStyle, left: 0, right: 0, top: textTop, bottom: sa.bottom, paddingLeft: side, paddingRight: sideR, paddingTop: textPadTop, paddingBottom: writing.bottomRoom, color: ink, caretColor: ink, overflowY: "auto", overscrollBehavior: "contain", touchAction: "pan-y", WebkitUserSelect: "text", userSelect: "text", overflowAnchor: "none" }}
+       />
+ 
+-      {/* invisible twin of the text box: the same width, the same letters, the same line-height and the same
+-          per-line direction — so where the caret's line is can be read off it (see lib/pageFeed) */}
+       <div
+         ref={mirrorRef}
+         aria-hidden
+         data-page-mirror
+         dir={dir}
+-        style={{
+-          position: "absolute",
+-          left: side,
+-          right: sideR,
+-          top: textTop,
+-          visibility: "hidden",
+-          pointerEvents: "none",
+-          whiteSpace: "pre-wrap",
+-          overflowWrap: "break-word",
+-          fontSize: page.fontSize,
+-          lineHeight: PAGE_LINE_HEIGHT,
+-          textAlign: "start",
+-          unicodeBidi: "plaintext",
+-          fontFamily: '"Inter", "Estedad", ui-sans-serif, system-ui, sans-serif',
+-        }}
++        style={{ ...textStyle, position: "absolute", left: side, right: sideR, top: textTop, visibility: "hidden", pointerEvents: "none", whiteSpace: "pre-wrap", overflowWrap: "break-word" }}
+       >
+         {page.text + "\u200b"}
+       </div>
+ 
+-      {/* THE COVERING FRAME: a sheet in the page's own colour over the writing and under every control. It runs from the top edge of the
+-          screen to the middle of the gap between the "search in text" button and the "+" button, across the whole width, so that text scrolled up to the top never shows behind the
+-          corner buttons and the title. Like the other controls it goes away while the page is scrolled down (and with the hide button). */}
+       <div
+         aria-hidden
+         data-page-frame
+         data-away={controlsHidden}
+-        className="pointer-events-none absolute"
+-        style={{ left: 0, right: 0, top: 0, height: `calc(${sa.top} + ${u.btn + u.gap / 2}px)`, background: fill, zIndex: 4 }}
++        className="pointer-events-none absolute inset-x-0 top-0"
++        style={{ height: `calc(${sa.top} + ${btn + u.gap / 2 + 2}px)`, background: fill, zIndex: 2 }}
+       />
+ 
+-      <div
+-        ref={barRef}
+-        data-page-controls
+-        data-away={controlsHidden}
+-        inert={controlsHidden}
+-        // (the buttons stand still over the page: they fade away when the page is scrolled down and come back when it is scrolled up)
+-        style={{ position: "absolute", left: 0, top: 0, width: "100%", height: 0 }}
+-        // (a press on a button: remember who has the keyboard, so that it is still theirs afterwards — see the effect above)
+-        onPointerDownCapture={() => {
+-          const active = document.activeElement;
+-          press.current = { holder: isTextBox(active) ? active : null, until: performance.now() + 700 };
+-        }}
+-        // (the button has done its work: whatever the browser did with the focus on the press has been put right by now)
+-        onClickCapture={() => {
+-          window.setTimeout(() => {
+-            press.current = null;
+-          }, 0);
+-        }}
+-      >
+-        {/* Secondary controls stay directly below the toolbar. */}
+-        {barOpen && asking && (
+-          <div
+-            role="alert"
+-            data-ui
+-            className="page-in fixed flex items-center justify-start text-left text-[12px] font-medium"
+-            style={{ left: popLeft, top: barTop, height: btn, maxWidth: `calc(100vw - ${u.btn + 48}px)`, color: appInk, zIndex: 5 }}
+-          >
+-            {t("Delete this page?")}
+-          </div>
+-        )}
+-
+-        {pickerRow}
+-
+-        {barOpen && sizing && !asking && (
+-          <PageFontSlider
+-            value={page.fontSize}
+-            // (the slider belongs to the app, not to the page: its pill is white — or dark in dark mode — whatever the page's colour,
+-            //  so its line and handle follow the app's mode, as the slider under a card's buttons does, and never the colour of the page)
+-            ink={appInk}
+-            panel={panel}
+-            length={sliderL}
+-            thickness={compact ? 30 : 34}
+-            top={popTop(0, sliderL)}
+-            left={popLeft}
+-            onValue={(v) => {
+-              engine.setPageFont(v);
+-              onChange();
+-            }}
+-            onSnap={() => engine.sound?.("snap")}
+-            onSliding={setSliding}
+-          />
+-        )}
+-
+-        {/* THE TOGGLE: the round button under the panel button, in the same column at the left. A tap opens the page's button bar under it —
+-            a column of buttons — and a tap again puts it away. Its picture is four dots in a square. */}
++      <div data-page-controls data-away={controlsHidden} inert={controlsHidden} className="absolute inset-x-0 top-0 h-0">
+         <button
+           type="button"
+           data-ui
+@@ -960,228 +287,133 @@
+           aria-label={t("Page buttons")}
+           title={t("Page buttons")}
+           aria-expanded={barOpen}
+-          onMouseDown={keep}
++          aria-controls={barOpen ? menuId : undefined}
++          onMouseDown={keepFocus}
+           onClick={() => {
+-            if (barOpen) {
+-              closeOpenControls();
+-              setAsking(false);
+-            }
+-            setBarOpen((o) => !o);
++            if (barOpen) closeMenu();
++            else setBarOpen(true);
+           }}
+-          className="fixed flex shrink-0 items-center justify-center rounded-full transition-transform active:scale-95"
+-          style={{
+-            left: sa.left,
+-            top: toggleTop,
+-            width: u.btn,
+-            height: u.btn,
+-            zIndex: 5,
+-            background: barOpen ? appInk : panel,
+-            color: barOpen ? panel : appInk,
+-            border: `1.5px solid ${appInk}`,
+-          }}
++          className={`${bt} absolute`}
++          style={{ ...ring, right: sa.right, top: toggleTop, background: barOpen ? appInk : panel, color: barOpen ? panel : appInk, zIndex: 5 }}
+         >
+-          {icon(
+-            barOpen ? (
+-              <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />
++          {icon(barOpen ? <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" /> : <><circle cx="8" cy="8" r="1.7" fill="currentColor" /><circle cx="16" cy="8" r="1.7" fill="currentColor" /><circle cx="8" cy="16" r="1.7" fill="currentColor" /><circle cx="16" cy="16" r="1.7" fill="currentColor" /></>, ic, 2)}
++        </button>
++
++        {barOpen && (
++          <div
++            id={menuId}
++            data-ui
++            data-page-bar
++            role="toolbar"
++            aria-label={t("Page")}
++            aria-orientation="horizontal"
++            dir="ltr"
++            className="page-toolbar page-bar-in absolute flex items-center"
++            style={{ right: barRight, top: toggleTop, gap: u.gap, height: btn, background: fill, borderRadius: 999, boxShadow: `0 0 0 5px ${fill}`, zIndex: 5 }}
++          >
++            {asking ? (
++              <>
++                <button type="button" data-page-action="no" aria-label={t("Cancel")} title={t("Cancel")} onMouseDown={keepFocus} onClick={() => setAsking(false)} className={bt} style={ring}>
++                  {icon(<path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />, ic, 2)}
++                </button>
++                <button type="button" data-page-action="yes" aria-label={t("Confirm delete")} title={t("Confirm delete")} onMouseDown={keepFocus} onClick={() => { closeMenu(); onDelete(); }} className={bt} style={ring}>
++                  {icon(<path d="M5 12.5l4.5 4.5L19 7.5" />, ic, 2)}
++                </button>
++              </>
+             ) : (
+               <>
+-                <circle cx="8" cy="8" r="1.7" fill="currentColor" />
+-                <circle cx="16" cy="8" r="1.7" fill="currentColor" />
+-                <circle cx="8" cy="16" r="1.7" fill="currentColor" />
+-                <circle cx="16" cy="16" r="1.7" fill="currentColor" />
++                <button type="button" data-page-action="font" aria-label={t("Text size")} title={t("Text size")} aria-expanded={sizing} onMouseDown={keepFocus} onClick={() => { setPicking(false); setSizing((open) => !open); }} className={bt} style={ring}>
++                  {icon(<path d="M5 19.5L12 4.5l7 15M8 14.2h8" />, ic, 2)}
++                </button>
++                <button type="button" data-page-action="color" aria-label={t("Change colour")} title={t("Change colour")} aria-expanded={picking} onMouseDown={keepFocus} onClick={() => { setSizing(false); setBright(false); setPicking((open) => !open); }} className={bt} style={ring}>
++                  {icon(<path d="M12 3.2c3.5 4.3 5.8 7.4 5.8 10.4a5.8 5.8 0 0 1-11.6 0c0-3 2.3-6.1 5.8-10.4z" />, ic)}
++                </button>
++                <button type="button" data-page-action="copy" aria-label={t("Copy the text")} title={t("Copy the text")} onMouseDown={keepFocus} onClick={() => { closeMenu(); onCopy(); }} className={bt} style={ring}>
++                  {icon(<><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="3" /><path d="M15.5 8.5V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v5.5a3 3 0 0 0 3 3h1.5" /></>, ic)}
++                </button>
++                <button type="button" data-page-action="trash" aria-label={t("Delete")} title={t("Delete")} onMouseDown={keepFocus} onClick={() => { setPicking(false); setSizing(false); setAsking(true); }} className={bt} style={ring}>
++                  {icon(<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6" />, ic)}
++                </button>
+               </>
+-            ),
+-            compact ? 18 : 20,
+-            2,
+-          )}
+-        </button>
+-
+-        {/* Only this toolbar fades while typing; the title and corner buttons stay visible. */}
+-        {barOpen && (
+-        <div
+-          data-ui
+-          data-page-bar
+-          role="toolbar"
+-          aria-label={t("Page")}
+-          aria-hidden={toolbarHidden}
+-          inert={toolbarHidden}
+-          data-typing={typing}
+-          dir="ltr"
+-          className="page-toolbar fixed flex flex-col items-center justify-start"
+-          style={{
+-            left: sa.left,
+-            top: barTop,
+-            width: btn,
+-            gap,
+-            zIndex: 5,
+-            opacity: toolbarHidden ? 0 : 1,
+-            visibility: toolbarHidden ? "hidden" : "visible",
+-            pointerEvents: toolbarHidden ? "none" : "auto",
+-            transform: toolbarHidden ? "translateX(-4px)" : "translateX(0)",
+-            transition: `${GLIDE}, opacity .18s ease, transform .18s ease, visibility .18s`,
+-          }}
+-        >
+-          {asking ? (
+-            <>
+-              <button type="button" data-page-action="no" aria-label={t("Cancel")} title={t("Cancel")} onMouseDown={keep} onClick={() => setAsking(false)} className={bt} style={ring}>
+-                {icon(<path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />, ic, 2.2)}
+-              </button>
++            )}
++          </div>
++        )}
++
++        {barOpen && asking && (
++          <div role="alert" className="page-pop-in absolute text-[12px] font-medium" style={{ right: barRight, top: popTop, maxWidth: availableWidth, color: appInk, zIndex: 5 }}>
++            {t("Delete this page?")}
++          </div>
++        )}
++
++        {barOpen && picking && !asking && (
++          <div data-ui data-page-colors role="group" aria-label={t("Change colour")} dir="ltr" className="page-pop-in absolute flex items-center" style={{ right: barRight, top: popTop, gap: colourGap, background: fill, borderRadius: 999, boxShadow: `0 0 0 5px ${fill}`, zIndex: 5 }}>
++            {palette.map((color) => (
+               <button
++                key={`${bright}${color}`}
+                 type="button"
+-                data-page-action="yes"
+-                aria-label={t("Confirm delete")}
+-                title={t("Confirm delete")}
+-                onMouseDown={keep}
+-              onClick={() => {
+-                press.current = null; // (the page goes: nothing is to be given back)
+-                setAsking(false);
+-                onDelete();
+-              }}
+-                className={bt}
+-                style={ring}
+-              >
+-                {icon(<path d="M5 12.5l4.5 4.5L19 7.5" />, ic, 2.2)}
+-              </button>
+-            </>
+-          ) : (
+-            <>
+-              <button
+-                type="button"
+-                data-page-action="font"
+-                aria-label={t("Text size")}
+-                title={t("Text size")}
+-                aria-expanded={sizing}
+-                onMouseDown={keep}
+-                onClick={() => {
+-                  setPicking(false);
+-                  setSizing((s) => !s);
+-                }}
+-                className={bt}
+-                style={ring}
+-              >
+-                {icon(<path d="M5 19.5L12 4.5l7 15M8 14.2h8" />, ic, 2)}
+-              </button>
+-              <button
+-                type="button"
+-                data-page-action="color"
+-                aria-label={t("Change colour")}
+-                title={t("Change colour")}
+-                aria-expanded={picking}
+-                onMouseDown={keep}
+-                onClick={() => {
+-                  setSizing(false);
+-                  setBright(false);
+-                  setPicking((p) => !p);
+-                }}
+-                className={bt}
+-                style={ring}
+-              >
+-                {icon(<path d="M12 3.2c3.5 4.3 5.8 7.4 5.8 10.4a5.8 5.8 0 0 1-11.6 0c0-3 2.3-6.1 5.8-10.4z" />, ic)}
+-              </button>
+-              <button type="button" data-page-action="copy" aria-label={t("Copy the text")} title={t("Copy the text")} onMouseDown={keep} onClick={onCopy} className={bt} style={ring}>
+-                {icon(
+-                  <>
+-                    <rect x="8.5" y="8.5" width="11.5" height="11.5" rx="3" />
+-                    <path d="M15.5 8.5V7a3 3 0 0 0-3-3H7a3 3 0 0 0-3 3v5.5a3 3 0 0 0 3 3h1.5" />
+-                  </>,
+-                  ic,
+-                )}
+-              </button>
+-              <button type="button" data-page-action="trash" aria-label={t("Delete")} title={t("Delete")} onMouseDown={keep} onClick={ask} className={bt} style={ring}>
+-                {icon(<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 10v6M14 10v6" />, ic)}
+-              </button>
+-            </>
+-          )}
+-        </div>
++                data-page-colour={color}
++                aria-label={t("Colour {color}", { color })}
++                title={t("Colour {color}", { color })}
++                aria-pressed={fill === color}
++                onMouseDown={keepFocus}
++                onClick={() => { engine.setPageColor(color); if (!bright) setPicking(false); onChange(); }}
++                className="hit-pad relative shrink-0 cursor-pointer rounded-full transition-shadow"
++                style={{ position: "relative", width: swatch, height: swatch, background: color, boxShadow: `inset 0 0 0 1px rgba(71,68,64,0.4), 0 0 0 2px ${fill}${fill === color ? `, 0 0 0 4px ${barInk}` : ""}` }}
++              />
++            ))}
++            <button type="button" data-page-wheel aria-label={bright ? t("Back to the usual colours") : t("Bright colours")} title={bright ? t("Back to the usual colours") : t("Bright colours")} aria-pressed={bright} onMouseDown={keepFocus} onClick={() => setBright((on) => !on)} className="hit-pad relative shrink-0 cursor-pointer overflow-hidden rounded-full" style={{ position: "relative", width: swatch, height: swatch, boxShadow: `inset 0 0 0 1px rgba(71,68,64,0.4), 0 0 0 2px ${fill}${bright ? `, 0 0 0 4px ${barInk}` : ""}` }}>
++              <PieSlices colors={bright ? CARD_COLORS : VIVID_COLORS} size={swatch} />
++            </button>
++          </div>
++        )}
++
++        {barOpen && sizing && !asking && (
++          <PageFontSlider value={page.fontSize} ink={appInk} panel={panel} length={Math.min(240, availableWidth)} thickness={compact ? 30 : 34} top={popTop} right={barRight} onValue={(value) => { engine.setPageFont(value); onChange(); }} onSnap={() => engine.sound?.("snap")} />
+         )}
+       </div>
+ 
+-      {/* THE BOTTOM RIGHT, in the column of the "+" button above — the same round buttons: the way back to the top, and under it the hide
+-          button. A tap on the first carries the page smoothly to its first line; a tap on the second puts every control away (and the keyboard
+-          with them) until the page is tapped. Both stay while the page is scrolled down (that is when they are wanted) and go only with the
+-          hide button. */}
+-      {!(controlsHidden && hiddenBy.current === "manual") && (
+-        <button
+-          type="button"
+-          data-ui
+-          data-page-top
+-          aria-label={t("Scroll to top")}
+-          title={t("Scroll to top")}
+-          tabIndex={-1}
+-          // (going to the top is reading, not writing: the button never gives the text the keyboard — and a keyboard that is up is put away)
+-          onPointerDown={(e) => e.preventDefault()}
+-          onMouseDown={keep}
+-          onClick={() => {
+-            const ta = areaRef.current;
+-            if (!ta) return;
+-            glide.current?.stop();
+-            // (the caret goes with the keyboard: nothing is left that would bring the page back down to where it was written)
+-            if (isTextBox(document.activeElement)) (document.activeElement as HTMLElement).blur();
+-            ta.scrollTo({ top: 0, behavior: "smooth" });
+-          }}
+-          className="page-in absolute flex shrink-0 items-center justify-center rounded-full transition-transform active:scale-95"
+-          style={{
+-            right: sa.right,
+-            bottom: `calc(${textBottom} + ${u.btn + u.gap}px)`,
+-            width: u.btn,
+-            height: u.btn,
+-            background: panel,
+-            color: appInk,
+-            border: `1.5px solid ${appInk}`,
+-            zIndex: 5,
+-          }}
+-        >
+-          {icon(<path d="M6 14.5l6-6 6 6" />, compact ? 18 : 20, 1.9)}
+-        </button>
++      {!controlsHidden && (
++        <>
++          <button
++            type="button"
++            data-ui
++            data-page-top
++            aria-label={t("Scroll to top")}
++            title={t("Scroll to top")}
++            onMouseDown={keepFocus}
++            onClick={() => {
++              writing.pause();
++              areaRef.current?.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
++            }}
++            className={`${bt} page-in absolute`}
++            style={{ ...ring, right: sa.right, bottom: sa.bottom, zIndex: 5 }}
++          >
++            {icon(<path d="M6 14.5l6-6 6 6" />, ic, 1.9)}
++          </button>
++          <button
++            type="button"
++            data-ui
++            data-page-action="hide"
++            aria-label={t("Hide controls")}
++            title={t("Hide controls")}
++            onMouseDown={keepFocus}
++            onClick={() => {
++              closeMenu();
++              writing.pause();
++              hiddenFocus.current = document.activeElement === areaRef.current;
++              const active = document.activeElement;
++              if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) active.blur();
++              onControlsHiddenChange(true, "manual");
++            }}
++            className={`${bt} page-in absolute`}
++            style={{ ...ring, right: sa.right, bottom: `calc(${sa.bottom} + ${btn + u.gap}px)`, zIndex: 5 }}
++          >
++            {icon(<path d="M9.88 9.88a3 3 0 0 0 4.24 4.24M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-3 3.88M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61M3 3l18 18" />, ic)}
++          </button>
++        </>
+       )}
+ 
+-      {!(controlsHidden && hiddenBy.current === "manual") && (
+-        <button
+-          type="button"
+-          data-ui
+-          data-page-action="hide"
+-          aria-label={t("Hide controls")}
+-          title={t("Hide controls")}
+-          tabIndex={-1}
+-          // (hiding is not writing: a press on the button never moves the keyboard by itself — the click below decides what is done with it)
+-          onPointerDown={(e) => e.preventDefault()}
+-          onMouseDown={keep}
+-          onClick={() => {
+-            // everything goes: the open colours and slider, the caret and the device's keyboard (the text lets go of its focus)
+-            closeOpenControls();
+-            setAsking(false);
+-            revealSelection.current = null;
+-            press.current = null; // (nothing is to be given back to the text box: it is meant to lose the keyboard)
+-            const active = document.activeElement;
+-            hadFocus.current = active === areaRef.current;
+-            if (isTextBox(active)) active.blur();
+-            setChrome(true, "manual");
+-          }}
+-          className="page-in absolute flex shrink-0 items-center justify-center rounded-full transition-transform active:scale-95"
+-          style={{
+-            right: sa.right,
+-            bottom: textBottom,
+-            width: u.btn,
+-            height: u.btn,
+-            background: panel,
+-            color: appInk,
+-            border: `1.5px solid ${appInk}`,
+-            zIndex: 5,
+-          }}
+-        >
+-          {icon(<path d="M9.88 9.88a3 3 0 0 0 4.24 4.24M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-3 3.88M6.61 6.61A13.53 13.53 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61M3 3l18 18" />, ic)}
+-        </button>
+-      )}
+-
+-      {controlsHidden && (
+-        <button
+-          type="button"
+-          data-page-reveal
+-          aria-label={t("Show controls")}
+-          className="sr-only"
+-          onClick={reveal}
+-        />
+-      )}
++      {controlsHidden && <button type="button" data-page-reveal aria-label={t("Show controls")} className="sr-only" onClick={reveal} />}
+     </div>
+   );
+-}
++}diff --git a/src/cherky/lib/pageFeed.ts b/src/cherky/lib/pageFeed.ts
+--- a/src/cherky/lib/pageFeed.ts
++++ b/src/cherky/lib/pageFeed.ts
+@@ -1,8 +1,8 @@
+ // The page's typewriter feed — the twin of the board's camera rule (Engine.followCaret) for the one scroll container a
+ // page has: its text box. The maths is kept apart from the DOM, so the rule can be read (and tested) on its own.
+ 
+-/** how far past the middle of what can be seen the writing line may go before the page is fed up (the board's CAMERA_BIAS) */
+-export const FEED_BIAS = 0.07;
++/** Keep the active writing line at the center of the visible area, above the keyboard. */
++export const FEED_BIAS = 0;
+ /** how long the glide takes to settle (ms) — the time the board's camera takes while writing (Engine.viewTau = 200) */
+ export const FEED_TAU = 200;
+ /** a move that is not worth a glide (px) */
+@@ -19,14 +19,16 @@
+   scrollTop: number;
+   /** the farthest the text box can be scrolled (scrollHeight - clientHeight, never below 0) */
+   maxScroll: number;
+-  /** a letter was written or taken away, or the caret stands at the very end of the text: the page is being written on */
++  /** fixed header coverage at the top of the textarea */
++  topInset?: number;
++  /** an explicit editing or caret gesture, never a button press or a passive selection event */
+   writing: boolean;
+ }
+ 
+ /**
+  * WHERE THE PAGE IS FED TO — the one rule for the text box's scroll while a page is being written on. It has no memory:
+  * where it puts the line depends only on where the line is now.
+- *   1. When the line being written on passes a line a little beyond the MIDDLE of what can be seen, the page is fed up
++ *   1. When the line being written on passes the MIDDLE of what can be seen, the page is fed up
+  *      until the line is back on that line — so there is always room below it for what is coming next, and the writing
+  *      creeps up a line at a time. Above that line the page stays exactly where it is.
+  *   2. The line being written on always stays in what can be seen: you cannot write what you cannot see — a keyboard
+@@ -34,15 +36,15 @@
+  * Returns the scrollTop the text box is to glide to, or null when the page is already right (nothing is moved then).
+  */
+ export function feedTarget(f: Feed): number | null {
+-  if (f.maxScroll <= 0 || f.viewH <= 0) return null;
+-  const rest = f.viewH * (0.5 + FEED_BIAS); // a little beyond the middle: the room below the line for the next lines
++  if (!f.writing || f.maxScroll <= 0 || f.viewH <= 0) return null;
++  const rest = f.viewH * (0.5 + FEED_BIAS);
+   const bottom = f.lineTop + f.lineH;
+   let target = f.scrollTop;
+-  // 1. the page follows the writing: the line rests a little beyond the middle of what can be seen
++  // Follow active writing only; passive UI interactions are rejected above.
+   if (f.writing && bottom > f.scrollTop + rest) target = bottom - rest;
+   // 2. the line itself stays in what can be seen (the least move that brings it back: a look around is not a reason to move)
+   if (bottom > f.scrollTop + f.viewH) target = Math.max(target, bottom - f.viewH);
+-  else if (f.lineTop < f.scrollTop) target = Math.min(target, f.lineTop);
++  else if (f.lineTop < f.scrollTop + (f.topInset ?? 0)) target = Math.min(target, f.lineTop - (f.topInset ?? 0));
+   target = Math.min(f.maxScroll, Math.max(0, target));
+   return Math.abs(target - f.scrollTop) < STILL ? null : target;
+ }
+@@ -146,6 +148,10 @@
+     const cur = el.scrollTop;
+     const next = cur + (goal - cur) * k;
+     el.scrollTop = Math.abs(goal - next) < STILL ? goal : next;
++    // Some engines quantize scrollTop. Keep the final sub-pixel steps from stalling the glide.
++    if (el.scrollTop === cur && Math.abs(goal - cur) > STILL) {
++      el.scrollTop = cur + Math.sign(goal - cur) * Math.min(1, Math.abs(goal - cur));
++    }
+     if (Math.abs(goal - el.scrollTop) > STILL) this.raf = requestAnimationFrame(this.step);
+   };
+ }
+diff --git a/src/cherky/lib/pageViewport.ts b/src/cherky/lib/pageViewport.ts
+new file mode 100644
+--- /dev/null
++++ b/src/cherky/lib/pageViewport.ts
+@@ -0,0 +1,75 @@
++import { useLayoutEffect, useRef, useState } from "react";
++import { keyboardInset } from "./keyboard";
++
++interface ViewportSize {
++  width: number;
++  height: number;
++}
++
++// Keep chrome in the visual viewport, independently of the textarea's scroll.
++export function usePageViewport(onResize: () => void): ViewportSize {
++  const resizeRef = useRef(onResize);
++  resizeRef.current = onResize;
++  const [size, setSize] = useState<ViewportSize>(() => ({ width: window.innerWidth, height: window.innerHeight }));
++
++  useLayoutEffect(() => {
++    const style = document.documentElement.style;
++    let lastWidth = -1;
++    let lastHeight = -1;
++    let frame = 0;
++    let until = 0;
++
++    const pin = () => {
++      const vv = window.visualViewport;
++      const unzoomed = !vv || vv.scale <= 1.05;
++      const top = unzoomed && vv ? Math.max(0, vv.offsetTop) : 0;
++      const bottom = window.innerHeight - keyboardInset(window.innerHeight);
++      const height = Math.max(1, Math.min(unzoomed && vv ? vv.height : window.innerHeight, bottom - top));
++      const width = window.innerWidth;
++      style.setProperty("--vv-top", `${top}px`);
++      style.setProperty("--page-vh", `${height}px`);
++
++      if (width !== lastWidth || height !== lastHeight) {
++        lastWidth = width;
++        lastHeight = height;
++        setSize({ width, height });
++        resizeRef.current();
++      }
++    };
++
++    // iOS can pan over several frames while its keyboard is opening.
++    const follow = () => {
++      until = performance.now() + 900;
++      if (frame) return;
++      const tick = () => {
++        pin();
++        frame = performance.now() < until ? requestAnimationFrame(tick) : 0;
++      };
++      frame = requestAnimationFrame(tick);
++    };
++
++    const vv = window.visualViewport;
++    const vk = (navigator as Navigator & { virtualKeyboard?: EventTarget }).virtualKeyboard;
++    vv?.addEventListener("resize", pin);
++    vv?.addEventListener("scroll", pin);
++    vk?.addEventListener("geometrychange", pin);
++    window.addEventListener("resize", pin);
++    document.addEventListener("focusin", follow);
++    document.addEventListener("focusout", follow);
++    pin();
++
++    return () => {
++      cancelAnimationFrame(frame);
++      vv?.removeEventListener("resize", pin);
++      vv?.removeEventListener("scroll", pin);
++      vk?.removeEventListener("geometrychange", pin);
++      window.removeEventListener("resize", pin);
++      document.removeEventListener("focusin", follow);
++      document.removeEventListener("focusout", follow);
++      style.removeProperty("--vv-top");
++      style.removeProperty("--page-vh");
++    };
++  }, []);
++
++  return size;
++}diff --git a/src/cherky/lib/usePageWriting.ts b/src/cherky/lib/usePageWriting.ts
+new file mode 100644
+--- /dev/null
++++ b/src/cherky/lib/usePageWriting.ts
+@@ -0,0 +1,270 @@
++import { useLayoutEffect, useRef, useState, type RefObject } from "react";
++import type { PageData } from "./markdown";
++import { caretLineTop, feedTarget, Glide, setMirrorText } from "./pageFeed";
++
++type FeedReason = "input" | "caret" | "viewport";
++
++interface Options {
++  pageId: string;
++  page: PageData | null;
++  areaRef: RefObject<HTMLTextAreaElement | null>;
++  mirrorRef: RefObject<HTMLDivElement | null>;
++  onDismissControls: () => void;
++}
++
++export interface PagePosition {
++  start: number;
++  end: number;
++  direction: "forward" | "backward" | "none";
++  top: number;
++  left: number;
++}
++
++const BOTTOM_ROOM = 12;
++
++export function usePageWriting({ pageId, page, areaRef, mirrorRef, onDismissControls }: Options) {
++  const [caretPosition, setCaretPosition] = useState(page?.text.length ?? 0);
++  const [bottomRoom, setBottomRoom] = useState(BOTTOM_ROOM);
++  const latest = useRef({ page, onDismissControls, bottomRoom });
++  latest.current = { page, onDismissControls, bottomRoom };
++  const glide = useRef<Glide | null>(null);
++  const frame = useRef(0);
++  const pending = useRef<FeedReason | null>(null);
++  const editing = useRef(false);
++  const selection = useRef({ start: -1, end: -1 });
++  const uiPosition = useRef<(PagePosition & { until: number }) | null>(null);
++
++  const capture = (): PagePosition | null => {
++    const ta = areaRef.current;
++    return ta ? { start: ta.selectionStart, end: ta.selectionEnd, direction: ta.selectionDirection, top: ta.scrollTop, left: ta.scrollLeft } : null;
++  };
++
++  const stop = () => {
++    glide.current?.stop();
++    cancelAnimationFrame(frame.current);
++    frame.current = 0;
++    pending.current = null;
++  };
++
++  const pause = () => {
++    stop();
++    editing.current = false;
++  };
++
++  const resume = () => {
++    editing.current = true;
++    uiPosition.current = null;
++  };
++
++  const restoreUiScroll = () => {
++    const ta = areaRef.current;
++    const position = uiPosition.current;
++    if (!ta || !position || performance.now() > position.until) return;
++    ta.scrollTop = position.top;
++    ta.scrollLeft = position.left;
++  };
++
++  const feed = () => {
++    frame.current = 0;
++    const reason = pending.current;
++    pending.current = null;
++    const ta = areaRef.current;
++    const mirror = mirrorRef.current;
++    const current = latest.current;
++    if (!reason || !editing.current || !ta || !mirror || !current.page || document.activeElement !== ta) return;
++
++    const css = getComputedStyle(ta);
++    const lineH = parseFloat(css.lineHeight) || current.page.fontSize * 1.7;
++    const paddingTop = parseFloat(css.paddingTop) || 0;
++    mirror.style.width = `${ta.clientWidth - (parseFloat(css.paddingLeft) || 0) - (parseFloat(css.paddingRight) || 0)}px`;
++    setMirrorText(mirror, ta.value);
++    const at = ta.selectionDirection === "backward" ? ta.selectionStart : ta.selectionEnd;
++    const lineTop = caretLineTop(mirror, at, lineH, paddingTop);
++    if (lineTop === null) return;
++
++    const below = Math.max(0, paddingTop + mirror.offsetHeight - lineTop - lineH);
++    const wantedRoom = Math.max(BOTTOM_ROOM, ta.clientHeight * 0.5 - below);
++    const more = Math.max(0, wantedRoom - current.bottomRoom);
++    if (more > 1) setBottomRoom(wantedRoom);
++    const topInset = parseFloat(getComputedStyle(document.querySelector("[data-page-frame]") ?? ta).height) || 0;
++    const target = feedTarget({
++      lineTop,
++      lineH,
++      viewH: ta.clientHeight,
++      scrollTop: ta.scrollTop,
++      maxScroll: Math.max(0, ta.scrollHeight - ta.clientHeight + more),
++      topInset: Math.min(topInset + 8, ta.clientHeight / 3),
++      writing: true,
++    });
++    if (target !== null) {
++      glide.current ??= new Glide();
++      glide.current.to(ta, target);
++    }
++  };
++
++  const feedRef = useRef(feed);
++  feedRef.current = feed;
++
++  const requestFeed = (reason: FeedReason) => {
++    if (!editing.current) return;
++    pending.current = reason;
++    if (!frame.current) frame.current = requestAnimationFrame(() => feedRef.current());
++  };
++
++  const syncSelection = () => {
++    const ta = areaRef.current;
++    if (!ta || document.activeElement !== ta) return;
++    const changed = selection.current.start !== ta.selectionStart || selection.current.end !== ta.selectionEnd;
++    selection.current = { start: ta.selectionStart, end: ta.selectionEnd };
++    setCaretPosition(ta.selectionDirection === "backward" ? ta.selectionStart : ta.selectionEnd);
++    if (changed && editing.current) requestFeed("caret");
++    else if (!editing.current) restoreUiScroll();
++  };
++
++  const onInput = () => {
++    resume();
++    syncSelection();
++    requestFeed("input");
++    latest.current.onDismissControls();
++  };
++
++  const handlers = useRef({ requestFeed, syncSelection, capture, stop, pause, resume, restoreUiScroll });
++  handlers.current = { requestFeed, syncSelection, capture, stop, pause, resume, restoreUiScroll };
++
++  useLayoutEffect(() => {
++    handlers.current.pause();
++    uiPosition.current = null;
++    selection.current = { start: -1, end: -1 };
++    setBottomRoom(BOTTOM_ROOM);
++    setCaretPosition(latest.current.page?.text.length ?? 0);
++  }, [pageId]);
++
++  useLayoutEffect(() => {
++    if (!editing.current) handlers.current.restoreUiScroll();
++  }, [page?.text, page?.fontSize]);
++
++  useLayoutEffect(() => {
++    const ta = areaRef.current;
++    if (!ta) return;
++    const restorations = new Set<number>();
++    const restoreAfterFocus = () => {
++      handlers.current.restoreUiScroll();
++      queueMicrotask(() => handlers.current.restoreUiScroll());
++      const id = requestAnimationFrame(() => {
++        restorations.delete(id);
++        handlers.current.restoreUiScroll();
++      });
++      restorations.add(id);
++    };
++
++    const pointer = (e: PointerEvent) => {
++      handlers.current.stop();
++      const el = e.target as Element | null;
++      if (!el?.closest("[data-page-controls]")) latest.current.onDismissControls();
++      if (e.target === ta) {
++        handlers.current.resume();
++        return;
++      }
++      handlers.current.pause();
++      const position = handlers.current.capture();
++      uiPosition.current = position ? { ...position, until: performance.now() + 900 } : null;
++      // Buttons keep the keyboard without refocusing an off-screen caret.
++      if (document.activeElement === ta && el?.closest("button, [role='slider']") && e.cancelable) e.preventDefault();
++    };
++
++    const click = (e: Event) => {
++      if (e.target === ta) return;
++      handlers.current.pause();
++      if (!uiPosition.current) {
++        const position = handlers.current.capture();
++        uiPosition.current = position ? { ...position, until: performance.now() + 900 } : null;
++      }
++    };
++
++    const key = (e: KeyboardEvent) => {
++      if (e.target !== ta || ["Tab", "Escape", "PageUp", "PageDown"].includes(e.key)) {
++        handlers.current.pause();
++        const position = handlers.current.capture();
++        uiPosition.current = position ? { ...position, until: performance.now() + 900 } : null;
++        return;
++      }
++      handlers.current.resume();
++    };
++
++    const focus = (e: FocusEvent) => {
++      if (e.target === ta) {
++        if (editing.current) handlers.current.requestFeed("caret");
++        else restoreAfterFocus();
++      }
++    };
++
++    const reading = () => {
++      uiPosition.current = null;
++      handlers.current.pause();
++      latest.current.onDismissControls();
++    };
++    const scroll = () => latest.current.onDismissControls();
++    const select = () => handlers.current.syncSelection();
++    const go = (e: Event) => {
++      const mirror = mirrorRef.current;
++      const pos = Number((e as CustomEvent).detail);
++      if (!mirror || !Number.isFinite(pos)) return;
++      reading();
++      const at = Math.max(0, Math.min(ta.value.length, pos));
++      setMirrorText(mirror, ta.value);
++      const css = getComputedStyle(ta);
++      mirror.style.width = `${ta.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight)}px`;
++      const lineTop = caretLineTop(mirror, at, parseFloat(css.lineHeight), parseFloat(css.paddingTop));
++      ta.setSelectionRange(at, at);
++      ta.scrollTop = Math.max(0, (lineTop ?? 0) - ta.clientHeight / 3);
++      setCaretPosition(at);
++    };
++
++    document.addEventListener("pointerdown", pointer, true);
++    document.addEventListener("click", click, true);
++    document.addEventListener("keydown", key, true);
++    document.addEventListener("selectionchange", select);
++    document.addEventListener("focusin", focus, true);
++    window.addEventListener("scroll", scroll, true);
++    window.addEventListener("wheel", reading, { passive: true, capture: true });
++    ta.addEventListener("touchmove", reading, { passive: true });
++    ta.addEventListener("select", select);
++    window.addEventListener("cherky:page-go", go);
++    const observer = new ResizeObserver(() => handlers.current.requestFeed("viewport"));
++    observer.observe(ta);
++
++    return () => {
++      handlers.current.stop();
++      restorations.forEach(cancelAnimationFrame);
++      observer.disconnect();
++      document.removeEventListener("pointerdown", pointer, true);
++      document.removeEventListener("click", click, true);
++      document.removeEventListener("keydown", key, true);
++      document.removeEventListener("selectionchange", select);
++      document.removeEventListener("focusin", focus, true);
++      window.removeEventListener("scroll", scroll, true);
++      window.removeEventListener("wheel", reading, true);
++      ta.removeEventListener("touchmove", reading);
++      ta.removeEventListener("select", select);
++      window.removeEventListener("cherky:page-go", go);
++    };
++  }, [areaRef, mirrorRef]);
++
++  const restore = (position: PagePosition, focus: boolean) => {
++    pause();
++    const ta = areaRef.current;
++    if (!ta) return;
++    uiPosition.current = { ...position, until: performance.now() + 900 };
++    if (focus) ta.focus({ preventScroll: true });
++    ta.setSelectionRange(position.start, position.end, position.direction);
++    restoreUiScroll();
++    setCaretPosition(position.end);
++  };
++
++  const onViewportResize = () => {
++    if (editing.current) requestFeed("viewport");
++    else restoreUiScroll();
++  };
++
++  return { caretPosition, bottomRoom, capture, restore, pause, onInput, onViewportResize };
++}diff --git a/src/index.css b/src/index.css
+--- a/src/index.css
++++ b/src/index.css
+@@ -922,10 +922,7 @@
+ .page-in {
+   animation: page-in 0.2s ease-out both;
+ }
+-/* The chrome of a page — its corner buttons and its title — and its own buttons, its frame at the top: they go away SMOOTHLY when the
+-   page is scrolled down (they fade and slide a little towards the edge they belong to, then stop answering), and come back the same
+-   way when it is scrolled up or the text is tapped to write. (Each element fades on its own: the wrapper of the app's chrome has no
+-   box, and giving it an opacity would put its buttons under the page for the length of the fade.) */
++/* Only the explicit hide action hides chrome. Scrolling never moves the controls. */
+ [data-page-chrome] > * {
+   transition: opacity 0.3s ease, translate 0.3s ease, visibility 0s linear 0s, scale 0.15s ease, transform 0.15s ease;
+ }
+@@ -962,15 +959,37 @@
+ }
+ .page-text {
+   scrollbar-width: none;
+-}
+-.page-toolbar button:focus-visible {
++  scroll-behavior: auto;
++  overflow-anchor: none;
++}
++.page-round:focus-visible,
++[data-page-font]:focus-visible {
+   outline: 2px solid currentColor;
+   outline-offset: 4px;
+ }
++@keyframes page-bar-in {
++  from { opacity: 0; transform: translateX(10px); }
++  to { opacity: 1; transform: translateX(0); }
++}
++@keyframes page-pop-in {
++  from { opacity: 0; transform: translateY(-5px); }
++  to { opacity: 1; transform: translateY(0); }
++}
++.page-bar-in {
++  animation: page-bar-in 180ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
++}
++.page-pop-in {
++  animation: page-pop-in 160ms ease-out backwards;
++}
+ .page-text::-webkit-scrollbar {
+   display: none;
+ }
+ @media (prefers-reduced-motion: reduce) {
++  .page-bar-in,
++  .page-pop-in,
++  .page-in {
++    animation-duration: 1ms !important;
++  }
+   .page-toolbar {
+     transition: none !important;
+   }
